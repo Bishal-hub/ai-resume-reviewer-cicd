@@ -1,0 +1,76 @@
+name: CI/CD Deploy AI Resume Reviewer
+
+# Trigger this workflow on every push to the main branch
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  # JOB 1: Continuous Integration (Test Code)
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run pytest unit tests
+        run: pytest
+
+  # JOB 2: Continuous Deployment (Deploy to EC2 via SSH)
+  deploy:
+    needs: test                                   # Only deploy if Job 1 (test) passes
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy container on AWS EC2
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.EC2_HOST }}           # EC2 Public IP from GitHub Secrets
+          username: ${{ secrets.EC2_USER }}       # 'ubuntu'
+          key: ${{ secrets.EC2_SSH_KEY }}         # Private SSH key
+          script: |
+            # Stop immediately if any command fails
+            set -e
+
+            # Clone repo on first run, or pull latest changes on future runs
+            if [ -d "ai-resume-reviewer-cicd" ]; then
+              cd ai-resume-reviewer-cicd
+              git pull origin main
+            else
+              git clone https://github.com/Bishal-hub/ai-resume-reviewer-cicd.git
+              cd ai-resume-reviewer-cicd
+            fi
+
+            # Securely fetch the decrypted Gemini API key from AWS SSM Parameter Store
+            GEMINI_API_KEY=$(aws ssm get-parameter \
+              --name "/ai-resume-reviewer/gemini-api-key" \
+              --with-decryption \
+              --region ap-south-1 \
+              --query "Parameter.Value" \
+              --output text)
+
+            # Build the updated slim Docker image
+            docker build -t ai-resume-reviewer:latest .
+
+            # Stop and remove the previous container if it exists
+            docker stop resume-api || true
+            docker rm resume-api || true
+
+            # Run the new container with the API key injected as an env variable
+            docker run -d \
+              --name resume-api \
+              --restart unless-stopped \
+              -p 8000:8000 \
+              -e GEMINI_API_KEY="$GEMINI_API_KEY" \
+              ai-resume-reviewer:latest
+
+            # Prune dangling/old images to keep Free Tier EBS disk space clean
+            docker image prune -f
